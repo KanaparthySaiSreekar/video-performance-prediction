@@ -298,10 +298,15 @@ def predict_single_video(
 
         # Compute view range (using log-scale uncertainty)
         import math
-        log_views = math.log1p(raw_views)
+        log_views = math.log1p(raw_views) if raw_views > 0 else 0
         uncertainty = 0.7  # ~2x range in each direction
-        lower_views = max(0, math.expm1(log_views - uncertainty))
-        upper_views = math.expm1(log_views + uncertainty)
+        if log_views > 0:
+            lower_views = max(0, math.expm1(log_views - uncertainty))
+            upper_views = math.expm1(log_views + uncertainty)
+        else:
+            # Fallback for zero/invalid predictions
+            lower_views = 0
+            upper_views = 1000
 
         # Format range
         def format_views(v):
@@ -315,6 +320,21 @@ def predict_single_video(
         print(f"\n{'='*40}")
         print("POPULARITY PREDICTION")
         print(f"{'='*40}")
+
+        # Check for prediction inconsistency
+        is_consistent = views_info.get("predictions_consistent", True)
+        used_fallback = views_info.get("used_classifier_fallback", False)
+
+        if not is_consistent:
+            print(f"  ⚠ WARNING: Regression and classifier disagree!")
+            if "_debug" in views_info:
+                debug = views_info["_debug"]
+                print(f"    - Regression predicted: {debug['regression_bucket']}")
+                print(f"    - Classifier predicted: {debug['classifier_bucket']}")
+            if used_fallback:
+                print(f"    - Using classifier prediction as fallback")
+            print()
+
         print(f"  Predicted Views:  {format_views(lower_views)} - {format_views(upper_views)} (expected: {formatted})")
         print(f"  View Tier:        {bucket}")
 
@@ -334,6 +354,10 @@ def predict_single_video(
         print(f"\n  What this means:")
         print(f"  This video is predicted to get around {formatted} views.")
         print(f"  It will likely fall in the {bucket} views tier.")
+
+        if not is_consistent:
+            print(f"\n  Note: The model's two prediction methods disagreed.")
+            print(f"  This may indicate the model needs more training on view prediction.")
 
     print(f"\nTemporal Analysis:")
     print(f"  Hook Strength:        {result['hook_strength']:.3f}")

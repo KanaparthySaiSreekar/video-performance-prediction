@@ -81,6 +81,14 @@ class Evaluator:
             continuous_label = batch["continuous_label"].to(self.device)
             bucket_label = batch["bucket_label"].to(self.device)
 
+            # View prediction labels (if available)
+            view_count_label = None
+            view_bucket_label = None
+            if "view_count_label" in batch:
+                view_count_label = batch["view_count_label"].to(self.device)
+            if "view_bucket_label" in batch:
+                view_bucket_label = batch["view_bucket_label"].to(self.device)
+
             # Forward pass
             predictions, _ = self.model(
                 video_features,
@@ -95,9 +103,19 @@ class Evaluator:
                 if pair_data:
                     pair_data = {k: v.to(self.device) for k, v in pair_data.items()}
 
+                # Build targets dict
+                targets = {
+                    "continuous": continuous_label,
+                    "bucket_label": bucket_label,
+                }
+                if view_count_label is not None:
+                    targets["view_count_label"] = view_count_label
+                if view_bucket_label is not None:
+                    targets["view_bucket_label"] = view_bucket_label
+
                 losses = loss_fn(
                     predictions,
-                    {"continuous": continuous_label, "bucket_label": bucket_label},
+                    targets,
                     pair_data,
                 )
                 total_loss += losses["total"].item()

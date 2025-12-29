@@ -239,17 +239,52 @@ class Predictor:
             # Convert from log-space to actual views (expm1 is inverse of log1p)
             predicted_views = max(0, torch.expm1(torch.tensor(log_views)).item())
 
-            # Determine view bucket
-            view_bucket_idx = 0
+            # Determine view bucket from regression
+            regression_bucket_idx = 0
             for i, threshold in enumerate(self.VIEW_BUCKET_THRESHOLDS):
                 if predicted_views >= threshold:
-                    view_bucket_idx = i + 1
+                    regression_bucket_idx = i + 1
+
+            # Get classifier bucket if available
+            classifier_bucket_idx = None
+            classifier_confidence = 0.0
+            if "view_bucket_probabilities" in results:
+                classifier_bucket_idx = results["predicted_view_bucket"][0].item()
+                view_probs = results["view_bucket_probabilities"][0].tolist()
+                classifier_confidence = view_probs[classifier_bucket_idx]
+
+            # Validation: Check if regression and classifier agree
+            predictions_consistent = True
+            if classifier_bucket_idx is not None:
+                bucket_diff = abs(regression_bucket_idx - classifier_bucket_idx)
+                # Allow 1 tier difference, flag if more
+                if bucket_diff > 1:
+                    predictions_consistent = False
+
+            # If inconsistent, use classifier prediction to estimate views
+            if not predictions_consistent and classifier_bucket_idx is not None:
+                # Use midpoint of classifier's predicted bucket
+                predicted_views = self._bucket_to_estimated_views(classifier_bucket_idx)
+                final_bucket_idx = classifier_bucket_idx
+                used_fallback = True
+            else:
+                final_bucket_idx = regression_bucket_idx
+                used_fallback = False
 
             # Format view count for display
             output["predicted_views"] = {
                 "raw": predicted_views,
                 "formatted": self._format_view_count(predicted_views),
-                "bucket": self.VIEW_BUCKET_NAMES[view_bucket_idx],
+                "bucket": self.VIEW_BUCKET_NAMES[final_bucket_idx],
+                "predictions_consistent": predictions_consistent,
+                "used_classifier_fallback": used_fallback,
+            }
+
+            # Add debug info
+            output["predicted_views"]["_debug"] = {
+                "raw_log_output": log_views,
+                "regression_bucket": self.VIEW_BUCKET_NAMES[regression_bucket_idx],
+                "classifier_bucket": self.VIEW_BUCKET_NAMES[classifier_bucket_idx] if classifier_bucket_idx is not None else None,
             }
 
         # Add view bucket probabilities if available
@@ -266,6 +301,23 @@ class Predictor:
                 output["predicted_views"]["bucket_confidence"] = view_probs[prob_bucket_idx]
 
         return output
+
+    def _bucket_to_estimated_views(self, bucket_idx: int) -> float:
+        """Convert bucket index to estimated view count (geometric mean of range)."""
+        import math
+        # Bucket ranges: [0, 1K), [1K, 10K), [10K, 100K), [100K, 1M), [1M, inf)
+        bucket_ranges = [
+            (100, 1_000),           # <1K: estimate 100-1K, midpoint ~316
+            (1_000, 10_000),        # 1K-10K: midpoint ~3.16K
+            (10_000, 100_000),      # 10K-100K: midpoint ~31.6K
+            (100_000, 1_000_000),   # 100K-1M: midpoint ~316K
+            (1_000_000, 10_000_000),  # 1M+: estimate 1M-10M, midpoint ~3.16M
+        ]
+        if bucket_idx < len(bucket_ranges):
+            low, high = bucket_ranges[bucket_idx]
+            # Geometric mean for log-normal distribution
+            return math.sqrt(low * high)
+        return 100_000  # Default fallback
 
     def _format_view_count(self, views: float) -> str:
         """Format view count in human-readable form (e.g., '125K')."""
