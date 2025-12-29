@@ -1,0 +1,287 @@
+"""
+Multi-Task Loss Functions.
+
+Combines:
+- MSE Loss for regression
+- Margin Ranking Loss for pairwise ranking
+- Cross-Entropy Loss for bucketing/classification
+"""
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from typing import Dict, Optional, Tuple
+
+
+class RegressionLoss(nn.Module):
+    """MSE loss for continuous value prediction."""
+
+    def __init__(self, reduction: str = "mean"):
+        super().__init__()
+        self.mse = nn.MSELoss(reduction=reduction)
+
+    def forward(
+        self,
+        predictions: torch.Tensor,
+        targets: torch.Tensor,
+    ) -> torch.Tensor:
+        """
+        Compute regression loss.
+
+        Args:
+            predictions: Predicted values [batch]
+            targets: Target values [batch]
+
+        Returns:
+            MSE loss scalar
+        """
+        return self.mse(predictions, targets)
+
+
+class RankingLoss(nn.Module):
+    """
+    Margin ranking loss for pairwise comparisons.
+
+    Loss = max(0, -y * (x_i - x_j) + margin)
+    where y = 1 if sample i should rank higher than j, else -1
+    """
+
+    def __init__(self, margin: float = 0.5, reduction: str = "mean"):
+        super().__init__()
+        self.margin_loss = nn.MarginRankingLoss(margin=margin, reduction=reduction)
+
+    def forward(
+        self,
+        score_i: torch.Tensor,
+        score_j: torch.Tensor,
+        labels: torch.Tensor,
+    ) -> torch.Tensor:
+        """
+        Compute ranking loss.
+
+        Args:
+            score_i: Ranking scores for sample i [num_pairs]
+            score_j: Ranking scores for sample j [num_pairs]
+            labels: 1 if y_i > y_j, -1 otherwise [num_pairs]
+
+        Returns:
+            Margin ranking loss scalar
+        """
+        return self.margin_loss(score_i, score_j, labels)
+
+
+class BucketingLoss(nn.Module):
+    """Cross-entropy loss for bucket classification."""
+
+    def __init__(
+        self,
+        num_classes: int = 4,
+        label_smoothing: float = 0.0,
+        class_weights: Optional[torch.Tensor] = None,
+    ):
+        super().__init__()
+        self.ce_loss = nn.CrossEntropyLoss(
+            weight=class_weights,
+            label_smoothing=label_smoothing,
+        )
+
+    def forward(
+        self,
+        logits: torch.Tensor,
+        targets: torch.Tensor,
+    ) -> torch.Tensor:
+        """
+        Compute bucketing loss.
+
+        Args:
+            logits: Bucket logits [batch, num_classes]
+            targets: Target bucket indices [batch]
+
+        Returns:
+            Cross-entropy loss scalar
+        """
+        return self.ce_loss(logits, targets)
+
+
+class CombinedLoss(nn.Module):
+    """
+    Combined multi-task loss for video performance prediction.
+
+    Balances regression, ranking, and bucketing objectives
+    with configurable weights.
+    """
+
+    def __init__(
+        self,
+        regression_weight: float = 1.0,
+        ranking_weight: float = 1.0,
+        bucketing_weight: float = 1.0,
+        ranking_margin: float = 0.5,
+        label_smoothing: float = 0.0,
+        num_buckets: int = 4,
+    ):
+        """
+        Initialize combined loss.
+
+        Args:
+            regression_weight: Weight for regression loss
+            ranking_weight: Weight for ranking loss
+            bucketing_weight: Weight for bucketing loss
+            ranking_margin: Margin for ranking loss
+            label_smoothing: Label smoothing for bucketing
+            num_buckets: Number of bucket classes
+        """
+        super().__init__()
+
+        self.regression_weight = regression_weight
+        self.ranking_weight = ranking_weight
+        self.bucketing_weight = bucketing_weight
+
+        self.regression_loss = RegressionLoss()
+        self.ranking_loss = RankingLoss(margin=ranking_margin)
+        self.bucketing_loss = BucketingLoss(
+            num_classes=num_buckets,
+            label_smoothing=label_smoothing,
+        )
+
+    def forward(
+        self,
+        predictions: Dict[str, torch.Tensor],
+        targets: Dict[str, torch.Tensor],
+        pair_data: Optional[Dict[str, torch.Tensor]] = None,
+    ) -> Dict[str, torch.Tensor]:
+        """
+        Compute combined loss.
+
+        Args:
+            predictions: Dict with 'regression', 'ranking_score', 'bucket_logits'
+            targets: Dict with 'continuous', 'bucket_label'
+            pair_data: Optional dict with 'pair_i', 'pair_j', 'pair_labels'
+
+        Returns:
+            Dict with individual losses and total loss
+        """
+        losses = {}
+
+        # Regression loss
+        if "continuous" in targets and "regression" in predictions:
+            losses["regression"] = (
+                self.regression_loss(predictions["regression"], targets["continuous"])
+                * self.regression_weight
+            )
+
+        # Ranking loss (requires pairs)
+        if pair_data is not None and "ranking_score" in predictions:
+            scores = predictions["ranking_score"]
+            pair_i = pair_data["pair_i"]
+            pair_j = pair_data["pair_j"]
+            pair_labels = pair_data["pair_labels"]
+
+            # Get scores for pairs
+            score_i = scores[pair_i]
+            score_j = scores[pair_j]
+
+            losses["ranking"] = (
+                self.ranking_loss(score_i, score_j, pair_labels)
+                * self.ranking_weight
+            )
+
+        # Bucketing loss
+        if "bucket_label" in targets and "bucket_logits" in predictions:
+            losses["bucketing"] = (
+                self.bucketing_loss(predictions["bucket_logits"], targets["bucket_label"])
+                * self.bucketing_weight
+            )
+
+        # Total loss
+        losses["total"] = sum(losses.values())
+
+        return losses
+
+    def forward_single_task(
+        self,
+        task: str,
+        predictions: torch.Tensor,
+        targets: torch.Tensor,
+        pair_data: Optional[Dict[str, torch.Tensor]] = None,
+    ) -> torch.Tensor:
+        """
+        Compute loss for a single task.
+
+        Args:
+            task: 'regression', 'ranking', or 'bucketing'
+            predictions: Task predictions
+            targets: Task targets
+            pair_data: Pair data for ranking task
+
+        Returns:
+            Loss scalar
+        """
+        if task == "regression":
+            return self.regression_loss(predictions, targets)
+
+        elif task == "ranking":
+            if pair_data is None:
+                raise ValueError("pair_data required for ranking loss")
+            score_i = predictions[pair_data["pair_i"]]
+            score_j = predictions[pair_data["pair_j"]]
+            return self.ranking_loss(score_i, score_j, pair_data["pair_labels"])
+
+        elif task == "bucketing":
+            return self.bucketing_loss(predictions, targets)
+
+        else:
+            raise ValueError(f"Unknown task: {task}")
+
+
+class FocalLoss(nn.Module):
+    """
+    Focal loss for handling class imbalance in bucketing.
+
+    Useful when 'Viral' bucket is rare compared to others.
+    """
+
+    def __init__(
+        self,
+        alpha: float = 1.0,
+        gamma: float = 2.0,
+        reduction: str = "mean",
+    ):
+        """
+        Initialize focal loss.
+
+        Args:
+            alpha: Weighting factor
+            gamma: Focusing parameter (higher = more focus on hard examples)
+            reduction: 'mean', 'sum', or 'none'
+        """
+        super().__init__()
+        self.alpha = alpha
+        self.gamma = gamma
+        self.reduction = reduction
+
+    def forward(
+        self,
+        logits: torch.Tensor,
+        targets: torch.Tensor,
+    ) -> torch.Tensor:
+        """
+        Compute focal loss.
+
+        Args:
+            logits: [batch, num_classes]
+            targets: [batch]
+
+        Returns:
+            Focal loss
+        """
+        ce_loss = F.cross_entropy(logits, targets, reduction="none")
+        pt = torch.exp(-ce_loss)  # probability of correct class
+        focal_loss = self.alpha * (1 - pt) ** self.gamma * ce_loss
+
+        if self.reduction == "mean":
+            return focal_loss.mean()
+        elif self.reduction == "sum":
+            return focal_loss.sum()
+        else:
+            return focal_loss
