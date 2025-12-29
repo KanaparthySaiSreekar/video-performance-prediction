@@ -251,11 +251,152 @@ class BucketingHead(nn.Module):
         return f"Bucket_{bucket_idx}"
 
 
+class UncertaintyHead(nn.Module):
+    """
+    Uncertainty-aware prediction head using quantile regression.
+
+    Outputs prediction intervals [y_low, y_median, y_high] rather than
+    point estimates, providing bounded ranges with defined confidence.
+
+    From PDF: "The model output should be an uncertainty-aware performance
+    prediction expressed as a bounded range rather than a single value."
+
+    Uses quantile regression with pinball loss to learn the 5th, 50th,
+    and 95th percentiles directly, without distributional assumptions.
+    """
+
+    DEFAULT_QUANTILES = [0.05, 0.5, 0.95]  # 90% prediction interval
+
+    def __init__(
+        self,
+        input_dim: int = 256,
+        hidden_dim: int = 64,
+        dropout: float = 0.1,
+        quantiles: Optional[list] = None,
+    ):
+        """
+        Initialize uncertainty head.
+
+        Args:
+            input_dim: Input feature dimension
+            hidden_dim: Hidden layer dimension
+            dropout: Dropout probability
+            quantiles: List of quantiles to predict (default: [0.05, 0.5, 0.95])
+        """
+        super().__init__()
+
+        self.quantiles = quantiles or self.DEFAULT_QUANTILES
+        self.num_quantiles = len(self.quantiles)
+
+        # Shared feature extraction
+        self.shared = nn.Sequential(
+            nn.Linear(input_dim, hidden_dim),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+        )
+
+        # Separate heads for each quantile to prevent crossing
+        # Lower quantile
+        self.lower_head = nn.Linear(hidden_dim, 1)
+        # Median (central estimate)
+        self.median_head = nn.Linear(hidden_dim, 1)
+        # Upper quantile (predict positive offset from median)
+        self.upper_offset_head = nn.Sequential(
+            nn.Linear(hidden_dim, 1),
+            nn.Softplus(),  # Ensures positive offset
+        )
+        # Lower offset from median (predict positive offset)
+        self.lower_offset_head = nn.Sequential(
+            nn.Linear(hidden_dim, 1),
+            nn.Softplus(),  # Ensures positive offset
+        )
+
+        self._init_weights()
+
+    def _init_weights(self):
+        for module in [self.shared, self.lower_head, self.median_head]:
+            if isinstance(module, nn.Sequential):
+                for m in module.modules():
+                    if isinstance(m, nn.Linear):
+                        nn.init.xavier_uniform_(m.weight)
+                        nn.init.zeros_(m.bias)
+            elif isinstance(module, nn.Linear):
+                nn.init.xavier_uniform_(module.weight)
+                nn.init.zeros_(module.bias)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """
+        Predict quantiles with monotonicity guarantee.
+
+        Uses offset-based parameterization to ensure:
+        lower <= median <= upper
+
+        Args:
+            x: Fused features [batch, input_dim]
+
+        Returns:
+            Quantile predictions [batch, 3] as [lower, median, upper]
+        """
+        h = self.shared(x)
+
+        # Predict median directly
+        median = self.median_head(h).squeeze(-1)
+
+        # Predict offsets (guaranteed positive via Softplus)
+        lower_offset = self.lower_offset_head(h).squeeze(-1)
+        upper_offset = self.upper_offset_head(h).squeeze(-1)
+
+        # Compute bounds with monotonicity guarantee
+        lower = median - lower_offset
+        upper = median + upper_offset
+
+        # Stack as [batch, 3]
+        return torch.stack([lower, median, upper], dim=-1)
+
+    def predict_interval(self, x: torch.Tensor) -> Dict[str, torch.Tensor]:
+        """
+        Get prediction interval with named outputs.
+
+        Args:
+            x: Fused features [batch, input_dim]
+
+        Returns:
+            Dict with 'lower', 'median', 'upper', 'confidence'
+        """
+        quantiles = self.forward(x)
+
+        return {
+            "lower": quantiles[:, 0],
+            "median": quantiles[:, 1],
+            "upper": quantiles[:, 2],
+            "confidence": self.quantiles[2] - self.quantiles[0],  # e.g., 0.90
+        }
+
+    def get_interval_width(self, x: torch.Tensor) -> torch.Tensor:
+        """
+        Compute prediction interval width (measure of uncertainty).
+
+        Larger width = more uncertainty.
+
+        Args:
+            x: Fused features [batch, input_dim]
+
+        Returns:
+            Interval widths [batch]
+        """
+        quantiles = self.forward(x)
+        return quantiles[:, 2] - quantiles[:, 0]
+
+
 class MultiTaskOutputHeads(nn.Module):
     """
     Combined multi-task output heads.
 
-    Provides all three prediction types from a shared representation.
+    Provides all prediction types from a shared representation:
+    - Regression: Point estimate
+    - Ranking: Score for pairwise comparison
+    - Bucketing: Performance tier classification
+    - Uncertainty: Prediction intervals [y_low, y_median, y_high]
     """
 
     def __init__(
@@ -264,6 +405,8 @@ class MultiTaskOutputHeads(nn.Module):
         hidden_dim: int = 64,
         num_buckets: int = 4,
         dropout: float = 0.1,
+        enable_uncertainty: bool = True,
+        quantiles: Optional[list] = None,
     ):
         """
         Initialize multi-task heads.
@@ -273,12 +416,21 @@ class MultiTaskOutputHeads(nn.Module):
             hidden_dim: Hidden dimension for each head
             num_buckets: Number of bucketing tiers
             dropout: Dropout probability
+            enable_uncertainty: Whether to include uncertainty head
+            quantiles: Quantiles for uncertainty (default: [0.05, 0.5, 0.95])
         """
         super().__init__()
+
+        self.enable_uncertainty = enable_uncertainty
 
         self.regression = RegressionHead(input_dim, hidden_dim, dropout)
         self.ranking = RankingHead(input_dim, hidden_dim, dropout)
         self.bucketing = BucketingHead(input_dim, hidden_dim, num_buckets, dropout)
+
+        if enable_uncertainty:
+            self.uncertainty = UncertaintyHead(
+                input_dim, hidden_dim, dropout, quantiles
+            )
 
     def forward(self, x: torch.Tensor) -> Dict[str, torch.Tensor]:
         """
@@ -292,12 +444,19 @@ class MultiTaskOutputHeads(nn.Module):
                 - regression: Continuous predictions [batch]
                 - ranking_score: Ranking scores [batch]
                 - bucket_logits: Bucket logits [batch, num_buckets]
+                - prediction_interval: Dict with lower/median/upper [batch] (if enabled)
         """
-        return {
+        outputs = {
             "regression": self.regression(x),
             "ranking_score": self.ranking(x),
             "bucket_logits": self.bucketing(x),
         }
+
+        if self.enable_uncertainty:
+            interval = self.uncertainty.predict_interval(x)
+            outputs["prediction_interval"] = interval
+
+        return outputs
 
     def predict_all(self, x: torch.Tensor) -> Dict[str, torch.Tensor]:
         """
@@ -307,13 +466,25 @@ class MultiTaskOutputHeads(nn.Module):
             x: Fused features [batch, input_dim]
 
         Returns:
-            Dictionary with processed predictions
+            Dictionary with processed predictions including intervals
         """
         outputs = self.forward(x)
 
-        return {
+        result = {
             "regression": outputs["regression"],
             "ranking_score": outputs["ranking_score"],
             "bucket_idx": torch.argmax(outputs["bucket_logits"], dim=-1),
             "bucket_probs": F.softmax(outputs["bucket_logits"], dim=-1),
         }
+
+        if self.enable_uncertainty and "prediction_interval" in outputs:
+            interval = outputs["prediction_interval"]
+            result["prediction_interval"] = {
+                "lower": interval["lower"],
+                "median": interval["median"],
+                "upper": interval["upper"],
+                "confidence": interval["confidence"],
+            }
+
+        return result
+

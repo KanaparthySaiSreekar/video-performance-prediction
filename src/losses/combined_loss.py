@@ -103,11 +103,147 @@ class BucketingLoss(nn.Module):
         return self.ce_loss(logits, targets)
 
 
+class QuantileLoss(nn.Module):
+    """
+    Pinball loss for quantile regression.
+
+    L(y, ŷ, τ) = max(τ(y - ŷ), (τ-1)(y - ŷ))
+
+    For τ=0.5 (median), this is equivalent to MAE.
+    For τ<0.5, penalizes over-prediction more.
+    For τ>0.5, penalizes under-prediction more.
+    """
+
+    def __init__(
+        self,
+        quantiles: list = None,
+        reduction: str = "mean",
+    ):
+        """
+        Initialize quantile loss.
+
+        Args:
+            quantiles: List of quantiles to compute loss for
+                      (default: [0.05, 0.5, 0.95] for 90% prediction interval)
+            reduction: 'mean', 'sum', or 'none'
+        """
+        super().__init__()
+        self.quantiles = quantiles or [0.05, 0.5, 0.95]
+        self.reduction = reduction
+
+    def forward(
+        self,
+        predictions: torch.Tensor,
+        targets: torch.Tensor,
+    ) -> torch.Tensor:
+        """
+        Compute quantile loss.
+
+        Args:
+            predictions: Predicted quantiles [batch, num_quantiles]
+            targets: Target values [batch]
+
+        Returns:
+            Quantile loss
+        """
+        # Expand targets to match predictions shape
+        targets = targets.unsqueeze(-1).expand_as(predictions)
+
+        losses = []
+        for i, q in enumerate(self.quantiles):
+            pred_q = predictions[:, i]
+            target = targets[:, i]
+
+            errors = target - pred_q
+            # Pinball loss: q * max(errors, 0) + (1-q) * max(-errors, 0)
+            loss = torch.max(q * errors, (q - 1) * errors)
+            losses.append(loss)
+
+        # Stack and reduce
+        all_losses = torch.stack(losses, dim=-1)
+
+        if self.reduction == "mean":
+            return all_losses.mean()
+        elif self.reduction == "sum":
+            return all_losses.sum()
+        else:
+            return all_losses
+
+
+class IntervalLoss(nn.Module):
+    """
+    Combined loss for prediction intervals.
+
+    Balances two objectives:
+    1. Coverage: The interval should contain the true value
+    2. Sharpness: The interval should be as narrow as possible
+
+    This encourages well-calibrated, informative prediction intervals.
+    """
+
+    def __init__(
+        self,
+        coverage_weight: float = 1.0,
+        sharpness_weight: float = 0.1,
+        confidence_level: float = 0.90,
+    ):
+        """
+        Initialize interval loss.
+
+        Args:
+            coverage_weight: Weight for coverage penalty
+            sharpness_weight: Weight for interval width penalty
+            confidence_level: Target coverage (e.g., 0.90 for 90% intervals)
+        """
+        super().__init__()
+        self.coverage_weight = coverage_weight
+        self.sharpness_weight = sharpness_weight
+        self.confidence_level = confidence_level
+
+    def forward(
+        self,
+        lower: torch.Tensor,
+        upper: torch.Tensor,
+        targets: torch.Tensor,
+    ) -> Dict[str, torch.Tensor]:
+        """
+        Compute interval loss.
+
+        Args:
+            lower: Lower bounds [batch]
+            upper: Upper bounds [batch]
+            targets: True values [batch]
+
+        Returns:
+            Dict with 'coverage_loss', 'sharpness_loss', 'total'
+        """
+        # Coverage: penalize when target is outside interval
+        below = torch.clamp(lower - targets, min=0)  # How far below lower bound
+        above = torch.clamp(targets - upper, min=0)  # How far above upper bound
+        coverage_loss = (below + above).mean()
+
+        # Sharpness: penalize wide intervals
+        width = upper - lower
+        sharpness_loss = width.mean()
+
+        # Combine
+        total = (
+            self.coverage_weight * coverage_loss
+            + self.sharpness_weight * sharpness_loss
+        )
+
+        return {
+            "coverage_loss": coverage_loss,
+            "sharpness_loss": sharpness_loss,
+            "total": total,
+        }
+
+
 class CombinedLoss(nn.Module):
     """
     Combined multi-task loss for video performance prediction.
 
-    Balances regression, ranking, and bucketing objectives
+    Balances regression, ranking, bucketing, and uncertainty objectives
     with configurable weights.
     """
 
@@ -116,9 +252,11 @@ class CombinedLoss(nn.Module):
         regression_weight: float = 1.0,
         ranking_weight: float = 1.0,
         bucketing_weight: float = 1.0,
+        uncertainty_weight: float = 0.5,
         ranking_margin: float = 0.5,
         label_smoothing: float = 0.0,
         num_buckets: int = 4,
+        quantiles: list = None,
     ):
         """
         Initialize combined loss.
@@ -127,15 +265,18 @@ class CombinedLoss(nn.Module):
             regression_weight: Weight for regression loss
             ranking_weight: Weight for ranking loss
             bucketing_weight: Weight for bucketing loss
+            uncertainty_weight: Weight for uncertainty (quantile + interval) loss
             ranking_margin: Margin for ranking loss
             label_smoothing: Label smoothing for bucketing
             num_buckets: Number of bucket classes
+            quantiles: Quantiles for uncertainty loss (default: [0.05, 0.5, 0.95])
         """
         super().__init__()
 
         self.regression_weight = regression_weight
         self.ranking_weight = ranking_weight
         self.bucketing_weight = bucketing_weight
+        self.uncertainty_weight = uncertainty_weight
 
         self.regression_loss = RegressionLoss()
         self.ranking_loss = RankingLoss(margin=ranking_margin)
@@ -143,6 +284,8 @@ class CombinedLoss(nn.Module):
             num_classes=num_buckets,
             label_smoothing=label_smoothing,
         )
+        self.quantile_loss = QuantileLoss(quantiles=quantiles)
+        self.interval_loss = IntervalLoss()
 
     def forward(
         self,
@@ -154,7 +297,8 @@ class CombinedLoss(nn.Module):
         Compute combined loss.
 
         Args:
-            predictions: Dict with 'regression', 'ranking_score', 'bucket_logits'
+            predictions: Dict with 'regression', 'ranking_score', 'bucket_logits',
+                        optionally 'prediction_interval'
             targets: Dict with 'continuous', 'bucket_label'
             pair_data: Optional dict with 'pair_i', 'pair_j', 'pair_labels'
 
@@ -191,6 +335,30 @@ class CombinedLoss(nn.Module):
             losses["bucketing"] = (
                 self.bucketing_loss(predictions["bucket_logits"], targets["bucket_label"])
                 * self.bucketing_weight
+            )
+
+        # Uncertainty loss (quantile + interval)
+        if "prediction_interval" in predictions and "continuous" in targets:
+            interval = predictions["prediction_interval"]
+
+            # Stack quantiles for quantile loss: [batch, 3]
+            quantile_preds = torch.stack([
+                interval["lower"],
+                interval["median"],
+                interval["upper"],
+            ], dim=-1)
+
+            quantile_loss = self.quantile_loss(quantile_preds, targets["continuous"])
+
+            # Interval loss for sharpness
+            interval_losses = self.interval_loss(
+                interval["lower"],
+                interval["upper"],
+                targets["continuous"],
+            )
+
+            losses["uncertainty"] = (
+                (quantile_loss + interval_losses["total"]) * self.uncertainty_weight
             )
 
         # Total loss
