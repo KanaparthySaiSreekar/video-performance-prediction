@@ -63,9 +63,12 @@ class VideoPerformancePredictor(nn.Module):
         fusion_output_dim: int = 256,
         # Output config
         num_buckets: int = 4,
+        num_view_buckets: int = 5,
         # Uncertainty config
         enable_uncertainty: bool = True,
         quantiles: Optional[list] = None,
+        # View prediction config
+        enable_view_prediction: bool = True,
         # Regularization
         dropout: float = 0.1,
         feature_dropout: float = 0.3,
@@ -87,6 +90,10 @@ class VideoPerformancePredictor(nn.Module):
             fusion_hidden_dim: Fusion MLP hidden dimension
             fusion_output_dim: Fusion output dimension (256)
             num_buckets: Number of performance tiers
+            num_view_buckets: Number of view count tiers (5)
+            enable_uncertainty: Enable quantile regression
+            quantiles: Quantile values for uncertainty estimation
+            enable_view_prediction: Enable view count prediction heads
             dropout: General dropout rate
             feature_dropout: Context feature dropout rate
         """
@@ -127,13 +134,15 @@ class VideoPerformancePredictor(nn.Module):
             dropout=dropout,
         )
 
-        # Multi-Task Output Heads (with uncertainty estimation)
+        # Multi-Task Output Heads (with uncertainty and view prediction)
         self.output_heads = MultiTaskOutputHeads(
             input_dim=fusion_output_dim,
             num_buckets=num_buckets,
+            num_view_buckets=num_view_buckets,
             dropout=dropout,
             enable_uncertainty=enable_uncertainty,
             quantiles=quantiles or [0.05, 0.5, 0.95],  # 90% prediction interval
+            enable_view_prediction=enable_view_prediction,
         )
 
         # Store dimensions for reference

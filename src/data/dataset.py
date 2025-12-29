@@ -120,6 +120,12 @@ class VideoPerformanceDataset(Dataset):
                 sample.continuous_label, dtype=torch.float32
             ),
             "bucket_label": torch.tensor(sample.bucket_label, dtype=torch.long),
+            "view_count_label": torch.tensor(
+                sample.view_count_label, dtype=torch.float32
+            ),
+            "view_bucket_label": torch.tensor(
+                sample.view_bucket_label, dtype=torch.long
+            ),
             "duration": torch.tensor(duration, dtype=torch.long),
             "idx": torch.tensor(idx, dtype=torch.long),
         }
@@ -178,6 +184,8 @@ def collate_fn(batch: List[Dict]) -> Dict[str, torch.Tensor]:
         },
         "continuous_label": torch.stack([b["continuous_label"] for b in batch]),
         "bucket_label": torch.stack([b["bucket_label"] for b in batch]),
+        "view_count_label": torch.stack([b["view_count_label"] for b in batch]),
+        "view_bucket_label": torch.stack([b["view_bucket_label"] for b in batch]),
         "duration": torch.stack([b["duration"] for b in batch]),
         "idx": torch.stack([b["idx"] for b in batch]),
     }

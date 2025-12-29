@@ -103,6 +103,78 @@ class BucketingLoss(nn.Module):
         return self.ce_loss(logits, targets)
 
 
+class ViewCountLoss(nn.Module):
+    """
+    Loss for view count prediction in log-space.
+
+    Uses smooth L1 (Huber) loss on log(views) for robustness
+    to outliers from viral videos.
+    """
+
+    def __init__(self, reduction: str = "mean", beta: float = 1.0):
+        """
+        Initialize view count loss.
+
+        Args:
+            reduction: 'mean', 'sum', or 'none'
+            beta: Threshold for smooth L1 transition
+        """
+        super().__init__()
+        self.smooth_l1 = nn.SmoothL1Loss(reduction=reduction, beta=beta)
+
+    def forward(
+        self,
+        log_predictions: torch.Tensor,
+        targets: torch.Tensor,
+    ) -> torch.Tensor:
+        """
+        Compute view count loss.
+
+        Args:
+            log_predictions: Predicted log(views) [batch]
+            targets: Target view counts (raw numbers) [batch]
+
+        Returns:
+            Smooth L1 loss in log-space
+        """
+        # Convert targets to log-space (add 1 to avoid log(0))
+        log_targets = torch.log1p(targets)
+        return self.smooth_l1(log_predictions, log_targets)
+
+
+class ViewBucketLoss(nn.Module):
+    """Cross-entropy loss for view bucket classification."""
+
+    def __init__(
+        self,
+        num_classes: int = 5,
+        label_smoothing: float = 0.0,
+        class_weights: Optional[torch.Tensor] = None,
+    ):
+        super().__init__()
+        self.ce_loss = nn.CrossEntropyLoss(
+            weight=class_weights,
+            label_smoothing=label_smoothing,
+        )
+
+    def forward(
+        self,
+        logits: torch.Tensor,
+        targets: torch.Tensor,
+    ) -> torch.Tensor:
+        """
+        Compute view bucket loss.
+
+        Args:
+            logits: View bucket logits [batch, num_classes]
+            targets: Target view bucket indices [batch]
+
+        Returns:
+            Cross-entropy loss scalar
+        """
+        return self.ce_loss(logits, targets)
+
+
 class QuantileLoss(nn.Module):
     """
     Pinball loss for quantile regression.
@@ -253,10 +325,14 @@ class CombinedLoss(nn.Module):
         ranking_weight: float = 1.0,
         bucketing_weight: float = 1.0,
         uncertainty_weight: float = 0.5,
+        view_regression_weight: float = 0.5,
+        view_bucketing_weight: float = 0.5,
         ranking_margin: float = 0.5,
         label_smoothing: float = 0.0,
         num_buckets: int = 4,
+        num_view_buckets: int = 5,
         quantiles: list = None,
+        enable_view_prediction: bool = True,
     ):
         """
         Initialize combined loss.
@@ -266,10 +342,14 @@ class CombinedLoss(nn.Module):
             ranking_weight: Weight for ranking loss
             bucketing_weight: Weight for bucketing loss
             uncertainty_weight: Weight for uncertainty (quantile + interval) loss
+            view_regression_weight: Weight for view count regression loss
+            view_bucketing_weight: Weight for view bucket classification loss
             ranking_margin: Margin for ranking loss
             label_smoothing: Label smoothing for bucketing
             num_buckets: Number of bucket classes
+            num_view_buckets: Number of view bucket classes (5)
             quantiles: Quantiles for uncertainty loss (default: [0.05, 0.5, 0.95])
+            enable_view_prediction: Whether to compute view prediction losses
         """
         super().__init__()
 
@@ -277,6 +357,9 @@ class CombinedLoss(nn.Module):
         self.ranking_weight = ranking_weight
         self.bucketing_weight = bucketing_weight
         self.uncertainty_weight = uncertainty_weight
+        self.view_regression_weight = view_regression_weight
+        self.view_bucketing_weight = view_bucketing_weight
+        self.enable_view_prediction = enable_view_prediction
 
         self.regression_loss = RegressionLoss()
         self.ranking_loss = RankingLoss(margin=ranking_margin)
@@ -286,6 +369,14 @@ class CombinedLoss(nn.Module):
         )
         self.quantile_loss = QuantileLoss(quantiles=quantiles)
         self.interval_loss = IntervalLoss()
+
+        # View count prediction losses
+        if enable_view_prediction:
+            self.view_count_loss = ViewCountLoss()
+            self.view_bucket_loss = ViewBucketLoss(
+                num_classes=num_view_buckets,
+                label_smoothing=label_smoothing,
+            )
 
     def forward(
         self,
@@ -298,8 +389,9 @@ class CombinedLoss(nn.Module):
 
         Args:
             predictions: Dict with 'regression', 'ranking_score', 'bucket_logits',
-                        optionally 'prediction_interval'
-            targets: Dict with 'continuous', 'bucket_label'
+                        optionally 'prediction_interval', 'view_count', 'view_bucket_logits'
+            targets: Dict with 'continuous', 'bucket_label', optionally
+                    'view_count_label', 'view_bucket_label'
             pair_data: Optional dict with 'pair_i', 'pair_j', 'pair_labels'
 
         Returns:
@@ -360,6 +452,28 @@ class CombinedLoss(nn.Module):
             losses["uncertainty"] = (
                 (quantile_loss + interval_losses["total"]) * self.uncertainty_weight
             )
+
+        # View count prediction losses
+        if self.enable_view_prediction:
+            # View count regression loss (in log-space)
+            if "view_count_label" in targets and "view_count" in predictions:
+                losses["view_regression"] = (
+                    self.view_count_loss(
+                        predictions["view_count"],
+                        targets["view_count_label"]
+                    )
+                    * self.view_regression_weight
+                )
+
+            # View bucket classification loss
+            if "view_bucket_label" in targets and "view_bucket_logits" in predictions:
+                losses["view_bucketing"] = (
+                    self.view_bucket_loss(
+                        predictions["view_bucket_logits"],
+                        targets["view_bucket_label"]
+                    )
+                    * self.view_bucketing_weight
+                )
 
         # Total loss
         losses["total"] = sum(losses.values())
