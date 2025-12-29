@@ -25,6 +25,10 @@ class SyntheticVideoSample:
     video_id: str
     duration: int
 
+    # View count prediction labels
+    view_count_label: float  # Predicted view count (raw number)
+    view_bucket_label: int  # View tier (0-4)
+
     # Metadata for debugging/analysis
     hook_strength: float
     novelty_decay_rate: float
@@ -44,6 +48,10 @@ class SyntheticDataGenerator:
     BUCKET_THRESHOLDS = [0.25, 0.50, 0.75]  # Low, Med, High, Viral
     BUCKET_NAMES = ["Low", "Medium", "High", "Viral"]
     PLATFORMS = ["tiktok", "youtube", "instagram", "facebook", "twitter"]
+
+    # View count buckets: <1K, 1K-10K, 10K-100K, 100K-1M, 1M+
+    VIEW_BUCKET_THRESHOLDS = [1_000, 10_000, 100_000, 1_000_000]
+    VIEW_BUCKET_NAMES = ["<1K", "1K-10K", "10K-100K", "100K-1M", "1M+"]
 
     def __init__(
         self,
@@ -237,6 +245,73 @@ class SyntheticDataGenerator:
                 return i
         return len(self.BUCKET_THRESHOLDS)  # Viral
 
+    def compute_view_count_label(
+        self,
+        hook_strength: float,
+        novelty_decay_rate: float,
+        duration: int,
+        platform: str,
+    ) -> float:
+        """
+        Compute synthetic view count prediction.
+
+        View count is influenced by:
+        - Hook strength (viral openings attract more views)
+        - Platform (TikTok has different distribution than YouTube)
+        - Duration (longer videos accumulate more views)
+        - Random viral variance (lottery effect)
+
+        Args:
+            hook_strength: Quality of the opening hook [0, 1]
+            novelty_decay_rate: Rate of novelty decay [0, 1]
+            duration: Video duration in seconds
+            platform: Platform name
+
+        Returns:
+            Predicted view count (raw number)
+        """
+        # Platform multipliers (TikTok videos get more views on average)
+        platform_multipliers = {
+            "tiktok": 2.0,
+            "youtube": 1.5,
+            "instagram": 1.2,
+            "facebook": 0.8,
+            "twitter": 0.6,
+        }
+        platform_mult = platform_multipliers.get(platform, 1.0)
+
+        # Base views from hook strength (0-100K base)
+        base_views = hook_strength * 100_000
+
+        # Novelty factor (low decay = sustained interest = more views)
+        novelty_factor = 1.0 + 0.5 * (1 - novelty_decay_rate)
+
+        # Duration bonus (longer = more accumulated views, log scale)
+        duration_factor = 1.0 + np.log1p(duration) / 10
+
+        # Random viral variance (some videos go viral randomly)
+        # Using lognormal for heavy-tailed distribution
+        viral_variance = np.exp(np.random.normal(0, 1.0))
+
+        # Combine factors
+        views = base_views * platform_mult * novelty_factor * duration_factor * viral_variance
+
+        # Add minimum floor and apply some noise
+        views = max(100, views + np.random.normal(0, views * 0.1))
+
+        return float(views)
+
+    def view_to_bucket(self, view_count: float) -> int:
+        """
+        Convert view count to bucket index.
+
+        Buckets: 0=<1K, 1=1K-10K, 2=10K-100K, 3=100K-1M, 4=1M+
+        """
+        for i, threshold in enumerate(self.VIEW_BUCKET_THRESHOLDS):
+            if view_count < threshold:
+                return i
+        return len(self.VIEW_BUCKET_THRESHOLDS)  # 1M+
+
     def generate_sample(self, video_id: Optional[str] = None) -> SyntheticVideoSample:
         """
         Generate a single synthetic video sample.
@@ -265,6 +340,12 @@ class SyntheticDataGenerator:
         )
         bucket_label = self.label_to_bucket(continuous_label)
 
+        # Compute view count labels
+        view_count_label = self.compute_view_count_label(
+            hook_strength, novelty_decay_rate, duration, platform
+        )
+        view_bucket_label = self.view_to_bucket(view_count_label)
+
         return SyntheticVideoSample(
             video_features=video_features,
             context_continuous=context_continuous,
@@ -273,6 +354,8 @@ class SyntheticDataGenerator:
             bucket_label=bucket_label,
             video_id=video_id or f"video_{np.random.randint(1_000_000)}",
             duration=duration,
+            view_count_label=view_count_label,
+            view_bucket_label=view_bucket_label,
             hook_strength=hook_strength,
             novelty_decay_rate=novelty_decay_rate,
             platform=platform,

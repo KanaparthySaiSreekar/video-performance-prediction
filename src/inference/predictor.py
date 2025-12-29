@@ -20,6 +20,8 @@ class Predictor:
     """
 
     BUCKET_NAMES = ["Low", "Medium", "High", "Viral"]
+    VIEW_BUCKET_NAMES = ["<1K", "1K-10K", "10K-100K", "100K-1M", "1M+"]
+    VIEW_BUCKET_THRESHOLDS = [1_000, 10_000, 100_000, 1_000_000]
 
     def __init__(
         self,
@@ -153,6 +155,16 @@ class Predictor:
                 "confidence": interval["confidence"],
             }
 
+        # Add view predictions if available
+        if "view_count" in predictions:
+            results["view_count"] = predictions["view_count"].cpu()
+        if "view_bucket_logits" in predictions:
+            results["view_bucket_logits"] = predictions["view_bucket_logits"].cpu()
+            results["predicted_view_bucket"] = predictions["view_bucket_logits"].argmax(dim=-1).cpu()
+            results["view_bucket_probabilities"] = torch.softmax(
+                predictions["view_bucket_logits"], dim=-1
+            ).cpu()
+
         return results
 
     def predict_single(
@@ -221,7 +233,61 @@ class Predictor:
                 "display": f"{lower:.2f} - {upper:.2f} ({conf_pct}% CI)",
             }
 
+        # Add view predictions if available
+        if "view_count" in results:
+            log_views = results["view_count"][0].item()
+            # Convert from log-space to actual views (expm1 is inverse of log1p)
+            predicted_views = max(0, torch.expm1(torch.tensor(log_views)).item())
+
+            # Determine view bucket
+            view_bucket_idx = 0
+            for i, threshold in enumerate(self.VIEW_BUCKET_THRESHOLDS):
+                if predicted_views >= threshold:
+                    view_bucket_idx = i + 1
+
+            # Format view count for display
+            output["predicted_views"] = {
+                "raw": predicted_views,
+                "formatted": self._format_view_count(predicted_views),
+                "bucket": self.VIEW_BUCKET_NAMES[view_bucket_idx],
+            }
+
+        # Add view bucket probabilities if available
+        if "view_bucket_probabilities" in results:
+            view_probs = results["view_bucket_probabilities"][0].tolist()
+            output["view_bucket_probabilities"] = {
+                name: prob for name, prob in zip(self.VIEW_BUCKET_NAMES, view_probs)
+            }
+
+            # Add predicted bucket from probabilities
+            if "predicted_views" in output:
+                prob_bucket_idx = results["predicted_view_bucket"][0].item()
+                output["predicted_views"]["bucket_from_classifier"] = self.VIEW_BUCKET_NAMES[prob_bucket_idx]
+                output["predicted_views"]["bucket_confidence"] = view_probs[prob_bucket_idx]
+
         return output
+
+    def _format_view_count(self, views: float) -> str:
+        """Format view count in human-readable form (e.g., '125K')."""
+        if views >= 1_000_000:
+            return f"{views / 1_000_000:.1f}M"
+        elif views >= 1_000:
+            return f"{views / 1_000:.0f}K"
+        else:
+            return f"{int(views)}"
+
+    def _compute_view_range(self, views: float, uncertainty: float = 0.5) -> tuple:
+        """Compute view count range based on uncertainty."""
+        # Use log-scale for range
+        import math
+        log_views = math.log1p(views)
+        log_lower = log_views - uncertainty
+        log_upper = log_views + uncertainty
+
+        lower = max(0, math.expm1(log_lower))
+        upper = math.expm1(log_upper)
+
+        return lower, upper
 
     def compare_videos(
         self,

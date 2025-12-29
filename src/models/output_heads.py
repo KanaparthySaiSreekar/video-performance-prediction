@@ -388,6 +388,132 @@ class UncertaintyHead(nn.Module):
         return quantiles[:, 2] - quantiles[:, 0]
 
 
+class ViewRegressionHead(nn.Module):
+    """
+    Regression head for predicting view counts.
+
+    Predicts log(views) for numerical stability with large view counts.
+    Output is exponentiated to get actual view count.
+    """
+
+    def __init__(
+        self,
+        input_dim: int = 256,
+        hidden_dim: int = 64,
+        dropout: float = 0.1,
+    ):
+        super().__init__()
+
+        self.head = nn.Sequential(
+            nn.Linear(input_dim, hidden_dim),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, 1),
+        )
+
+        self._init_weights()
+
+    def _init_weights(self):
+        for module in self.head.modules():
+            if isinstance(module, nn.Linear):
+                nn.init.xavier_uniform_(module.weight)
+                nn.init.zeros_(module.bias)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """
+        Predict log view count.
+
+        Args:
+            x: Fused features [batch, input_dim]
+
+        Returns:
+            Log view count predictions [batch]
+        """
+        return self.head(x).squeeze(-1)
+
+    def predict_views(self, x: torch.Tensor) -> torch.Tensor:
+        """
+        Predict actual view count (exponentiated).
+
+        Args:
+            x: Fused features [batch, input_dim]
+
+        Returns:
+            View count predictions [batch]
+        """
+        log_views = self.forward(x)
+        return torch.exp(log_views)
+
+
+class ViewBucketHead(nn.Module):
+    """
+    Classification head for view count tiers.
+
+    Classifies videos into view ranges:
+    - 0: <1K views
+    - 1: 1K-10K views
+    - 2: 10K-100K views
+    - 3: 100K-1M views
+    - 4: 1M+ views
+    """
+
+    VIEW_BUCKET_NAMES = ["<1K", "1K-10K", "10K-100K", "100K-1M", "1M+"]
+
+    def __init__(
+        self,
+        input_dim: int = 256,
+        hidden_dim: int = 64,
+        num_buckets: int = 5,
+        dropout: float = 0.1,
+    ):
+        super().__init__()
+
+        self.num_buckets = num_buckets
+
+        self.head = nn.Sequential(
+            nn.Linear(input_dim, hidden_dim),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, num_buckets),
+        )
+
+        self._init_weights()
+
+    def _init_weights(self):
+        for module in self.head.modules():
+            if isinstance(module, nn.Linear):
+                nn.init.xavier_uniform_(module.weight)
+                nn.init.zeros_(module.bias)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """
+        Compute view bucket logits.
+
+        Args:
+            x: Fused features [batch, input_dim]
+
+        Returns:
+            View bucket logits [batch, num_buckets]
+        """
+        return self.head(x)
+
+    def predict_bucket(self, x: torch.Tensor) -> torch.Tensor:
+        """Predict view bucket index."""
+        logits = self.forward(x)
+        return torch.argmax(logits, dim=-1)
+
+    def predict_probs(self, x: torch.Tensor) -> torch.Tensor:
+        """Get view bucket probabilities."""
+        logits = self.forward(x)
+        return F.softmax(logits, dim=-1)
+
+    def get_bucket_name(self, bucket_idx: int) -> str:
+        """Get human-readable bucket name."""
+        if bucket_idx < len(self.VIEW_BUCKET_NAMES):
+            return self.VIEW_BUCKET_NAMES[bucket_idx]
+        return f"Bucket_{bucket_idx}"
+
+
 class MultiTaskOutputHeads(nn.Module):
     """
     Combined multi-task output heads.
@@ -397,6 +523,7 @@ class MultiTaskOutputHeads(nn.Module):
     - Ranking: Score for pairwise comparison
     - Bucketing: Performance tier classification
     - Uncertainty: Prediction intervals [y_low, y_median, y_high]
+    - View Prediction: View count regression and bucketing
     """
 
     def __init__(
@@ -406,6 +533,8 @@ class MultiTaskOutputHeads(nn.Module):
         num_buckets: int = 4,
         dropout: float = 0.1,
         enable_uncertainty: bool = True,
+        enable_view_prediction: bool = True,
+        num_view_buckets: int = 5,
         quantiles: Optional[list] = None,
     ):
         """
@@ -417,11 +546,14 @@ class MultiTaskOutputHeads(nn.Module):
             num_buckets: Number of bucketing tiers
             dropout: Dropout probability
             enable_uncertainty: Whether to include uncertainty head
+            enable_view_prediction: Whether to include view prediction heads
+            num_view_buckets: Number of view tiers (default 5)
             quantiles: Quantiles for uncertainty (default: [0.05, 0.5, 0.95])
         """
         super().__init__()
 
         self.enable_uncertainty = enable_uncertainty
+        self.enable_view_prediction = enable_view_prediction
 
         self.regression = RegressionHead(input_dim, hidden_dim, dropout)
         self.ranking = RankingHead(input_dim, hidden_dim, dropout)
@@ -431,6 +563,10 @@ class MultiTaskOutputHeads(nn.Module):
             self.uncertainty = UncertaintyHead(
                 input_dim, hidden_dim, dropout, quantiles
             )
+
+        if enable_view_prediction:
+            self.view_regression = ViewRegressionHead(input_dim, hidden_dim, dropout)
+            self.view_bucketing = ViewBucketHead(input_dim, hidden_dim, num_view_buckets, dropout)
 
     def forward(self, x: torch.Tensor) -> Dict[str, torch.Tensor]:
         """
@@ -445,6 +581,8 @@ class MultiTaskOutputHeads(nn.Module):
                 - ranking_score: Ranking scores [batch]
                 - bucket_logits: Bucket logits [batch, num_buckets]
                 - prediction_interval: Dict with lower/median/upper [batch] (if enabled)
+                - view_log_count: Log view count predictions [batch] (if enabled)
+                - view_bucket_logits: View bucket logits [batch, 5] (if enabled)
         """
         outputs = {
             "regression": self.regression(x),
@@ -456,6 +594,10 @@ class MultiTaskOutputHeads(nn.Module):
             interval = self.uncertainty.predict_interval(x)
             outputs["prediction_interval"] = interval
 
+        if self.enable_view_prediction:
+            outputs["view_count"] = self.view_regression(x)  # log(views)
+            outputs["view_bucket_logits"] = self.view_bucketing(x)
+
         return outputs
 
     def predict_all(self, x: torch.Tensor) -> Dict[str, torch.Tensor]:
@@ -466,7 +608,7 @@ class MultiTaskOutputHeads(nn.Module):
             x: Fused features [batch, input_dim]
 
         Returns:
-            Dictionary with processed predictions including intervals
+            Dictionary with processed predictions including intervals and view counts
         """
         outputs = self.forward(x)
 
@@ -485,6 +627,11 @@ class MultiTaskOutputHeads(nn.Module):
                 "upper": interval["upper"],
                 "confidence": interval["confidence"],
             }
+
+        if self.enable_view_prediction and "view_count" in outputs:
+            result["view_count_raw"] = torch.exp(outputs["view_count"])  # Convert from log
+            result["view_bucket_idx"] = torch.argmax(outputs["view_bucket_logits"], dim=-1)
+            result["view_bucket_probs"] = F.softmax(outputs["view_bucket_logits"], dim=-1)
 
         return result
 

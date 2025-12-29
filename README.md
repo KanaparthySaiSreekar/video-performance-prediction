@@ -8,13 +8,14 @@ This system predicts how well a marketing video will perform (engagement rate, v
 
 - **Temporal Visual Dynamics**: How visual content evolves second-by-second (hooks, pacing, novelty decay)
 - **Contextual Signals**: Platform, posting time, historical metrics
-- **Multi-Task Predictions**: Regression scores, relative rankings, and performance tier classification
+- **Multi-Task Predictions**: Regression scores, relative rankings, performance tier classification, and **view count predictions**
 
 ### Key Features
 
 - **Temporal Transformer Architecture**: Captures "hook strength" in opening seconds and engagement patterns
 - **Late Fusion Design**: Prevents context from polluting visual representation learning
-- **Three Prediction Modes**: Regression, Ranking, and Bucketing (Low/Medium/High/Viral)
+- **Five Prediction Modes**: Regression, Ranking, Bucketing (Low/Medium/High/Viral), View Count, and View Tier
+- **Popularity Prediction**: Estimates view count with range (e.g., "50K - 200K views") and tier classification
 - **LLM Explanation Layer**: Translates model outputs to natural language insights
 - **VideoMAE Integration**: State-of-the-art video feature extraction
 
@@ -434,8 +435,8 @@ Video → VideoMAE → Per-second Embeddings (1536-d)
 Context → MLP (128-d) → Late Fusion (640-d → 256-d)
                           ↓
                     Output Heads
-                   ↙    ↓    ↘
-            Regression Ranking Bucketing
+                   ↙    ↓    ↘    ↘
+            Regression Ranking Bucketing View Count
 ```
 
 ### Components
@@ -449,6 +450,8 @@ Context → MLP (128-d) → Late Fusion (640-d → 256-d)
 | Regression Head | 256-d | 1 | Continuous score |
 | Ranking Head | 256-d | 1 | Relative ranking |
 | Bucketing Head | 256-d | 4 | Performance tier |
+| View Count Head | 256-d | 1 | Predicted views (log-space) |
+| View Bucket Head | 256-d | 5 | View tier (<1K to 1M+) |
 
 ### Why This Architecture?
 
@@ -481,6 +484,8 @@ result = predictor.predict_single(
 # - ranking_score: float
 # - predicted_bucket: str ("Low"/"Medium"/"High"/"Viral")
 # - bucket_probabilities: dict
+# - predicted_views: dict with 'raw', 'formatted', 'bucket'
+# - view_bucket_probabilities: dict (<1K to 1M+)
 # - hook_strength: float
 # - engagement_drop_time: int
 # - attention_weights: list
@@ -545,6 +550,11 @@ result = predictor.predict_single(features)
 
 print(f"Predicted: {result['predicted_bucket']}")
 print(f"Hook Strength: {result['hook_strength']:.2f}")
+
+# View count prediction
+if "predicted_views" in result:
+    print(f"Predicted Views: {result['predicted_views']['formatted']}")
+    print(f"View Tier: {result['predicted_views']['bucket']}")
 ```
 
 ### Example 2: Compare Two Videos

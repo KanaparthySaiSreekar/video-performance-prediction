@@ -82,6 +82,8 @@ The system predicts marketing video performance using a modular architecture tha
               │ Regression → ŷ  │
               │ Ranking → score │
               │ Bucketing → p() │
+              │ View Count → v  │
+              │ View Bucket →t  │
               └────────┬────────┘
                        ▼
               ┌─────────────────┐
@@ -228,12 +230,24 @@ def compute_label(hook_strength, novelty_decay_rate, context, platform):
 
 #### 3.1.3 Bucket Thresholds
 
+**Performance Buckets:**
+
 | Bucket | Label Range | Description |
 |--------|-------------|-------------|
 | Low | [0.00, 0.25) | Poor performance |
 | Medium | [0.25, 0.50) | Average performance |
 | High | [0.50, 0.75) | Good performance |
 | Viral | [0.75, 1.00] | Exceptional performance |
+
+**View Count Buckets:**
+
+| Bucket | View Range | Description |
+|--------|------------|-------------|
+| Tier 0 | <1K | Low visibility |
+| Tier 1 | 1K-10K | Growing reach |
+| Tier 2 | 10K-100K | Good exposure |
+| Tier 3 | 100K-1M | High visibility |
+| Tier 4 | 1M+ | Viral reach |
 
 #### 3.1.4 Platform Distributions
 
@@ -715,6 +729,41 @@ class BucketingHead(nn.Module):
     """
 ```
 
+#### 4.6.4 View Regression Head
+
+```python
+class ViewRegressionHead(nn.Module):
+    """
+    Predicts view count in log-space.
+
+    Use Case: Popularity forecasting, reach estimation
+    Example: Predicted views = exp(output)
+
+    Architecture:
+        Linear(256 → 64) + ReLU + Dropout + Linear(64 → 1)
+
+    Output: log(views) ∈ ℝ (scalar per sample)
+    Actual views: exp(output)
+    """
+```
+
+#### 4.6.5 View Bucket Head
+
+```python
+class ViewBucketHead(nn.Module):
+    """
+    Classifies into view count tiers.
+
+    Use Case: Quick view potential assessment
+    Buckets: {<1K, 1K-10K, 10K-100K, 100K-1M, 1M+}
+
+    Architecture:
+        Linear(256 → 64) + ReLU + Dropout + Linear(64 → 5)
+
+    Output: logits ∈ ℝ[5]
+    """
+```
+
 ### 4.7 Full Model
 
 **File**: `src/models/full_model.py`
@@ -742,6 +791,8 @@ class VideoPerformancePredictor(nn.Module):
         regression: [batch]
         ranking_score: [batch]
         bucket_logits: [batch, 4]
+        view_count: [batch] (log-space)
+        view_bucket_logits: [batch, 5]
     """
 ```
 
@@ -820,22 +871,50 @@ class BucketingLoss(nn.Module):
     """
 ```
 
-### 5.4 Combined Loss
+### 5.4 View Count Loss
+
+```python
+class ViewCountLoss(nn.Module):
+    """
+    Smooth L1 loss for view count prediction in log-space.
+
+    L_view = SmoothL1(log(ŷ), log(y))
+
+    Log-space provides stability for large view counts
+    and handles the heavy-tailed distribution of viral videos.
+    """
+```
+
+### 5.5 View Bucket Loss
+
+```python
+class ViewBucketLoss(nn.Module):
+    """
+    Cross-Entropy for view tier classification.
+
+    L_view_bucket = -(1/N) Σ log(p(tier=k))
+
+    5 tiers: <1K, 1K-10K, 10K-100K, 100K-1M, 1M+
+    """
+```
+
+### 5.6 Combined Loss
 
 ```python
 class CombinedLoss(nn.Module):
     """
-    Multi-task loss combining all three objectives.
+    Multi-task loss combining all five objectives.
 
     L_total = w_reg * L_reg + w_rank * L_rank + w_bucket * L_bucket
+            + w_view_reg * L_view + w_view_bucket * L_view_bucket
 
-    Default weights: all 1.0
+    Default weights: 1.0 for main tasks, 0.5 for view tasks
 
     Returns dict with individual losses and total.
     """
 ```
 
-### 5.5 Focal Loss (Alternative)
+### 5.7 Focal Loss (Alternative)
 
 ```python
 class FocalLoss(nn.Module):
@@ -1038,6 +1117,19 @@ class Predictor:
         "Medium": 0.15,
         "High": 0.65,
         "Viral": 0.15
+    },
+    "predicted_views": {
+        "raw": 125000,
+        "formatted": "125K",
+        "bucket": "10K-100K",
+        "bucket_confidence": 0.52
+    },
+    "view_bucket_probabilities": {
+        "<1K": 0.05,
+        "1K-10K": 0.15,
+        "10K-100K": 0.52,
+        "100K-1M": 0.22,
+        "1M+": 0.06
     },
     "hook_strength": 0.82,
     "engagement_drop_time": 12,

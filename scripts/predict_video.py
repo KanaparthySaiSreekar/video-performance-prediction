@@ -289,6 +289,52 @@ def predict_single_video(
         bar = "█" * int(prob * 20)
         print(f"  {bucket:8s}: {prob:5.1%} {bar}")
 
+    # Display popularity prediction if available
+    if "predicted_views" in result:
+        views_info = result["predicted_views"]
+        raw_views = views_info["raw"]
+        formatted = views_info["formatted"]
+        bucket = views_info.get("bucket_from_classifier", views_info["bucket"])
+
+        # Compute view range (using log-scale uncertainty)
+        import math
+        log_views = math.log1p(raw_views)
+        uncertainty = 0.7  # ~2x range in each direction
+        lower_views = max(0, math.expm1(log_views - uncertainty))
+        upper_views = math.expm1(log_views + uncertainty)
+
+        # Format range
+        def format_views(v):
+            if v >= 1_000_000:
+                return f"{v / 1_000_000:.1f}M"
+            elif v >= 1_000:
+                return f"{v / 1_000:.0f}K"
+            else:
+                return f"{int(v)}"
+
+        print(f"\n{'='*40}")
+        print("POPULARITY PREDICTION")
+        print(f"{'='*40}")
+        print(f"  Predicted Views:  {format_views(lower_views)} - {format_views(upper_views)} (expected: {formatted})")
+        print(f"  View Tier:        {bucket}")
+
+        # Show bucket confidence if available
+        if "bucket_confidence" in views_info:
+            conf_pct = int(views_info["bucket_confidence"] * 100)
+            print(f"  Tier Confidence:  {conf_pct}%")
+
+        # Show view tier probabilities if available
+        if "view_bucket_probabilities" in result:
+            print(f"\n  View Tier Probabilities:")
+            for tier, prob in result["view_bucket_probabilities"].items():
+                bar = "█" * int(prob * 20)
+                print(f"    {tier:10s}: {prob:5.1%} {bar}")
+
+        # Plain language explanation
+        print(f"\n  What this means:")
+        print(f"  This video is predicted to get around {formatted} views.")
+        print(f"  It will likely fall in the {bucket} views tier.")
+
     print(f"\nTemporal Analysis:")
     print(f"  Hook Strength:        {result['hook_strength']:.3f}")
     print(f"  Engagement Drop Time: {result['engagement_drop_time']}s")

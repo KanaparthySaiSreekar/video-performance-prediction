@@ -27,10 +27,12 @@ python scripts/train.py --epochs 100 --batch_size 32
 
 1. **Data Generation**: Synthetic data is automatically generated (no real videos needed!)
 2. **Forward Pass**: Video features flow through the model architecture
-3. **Loss Calculation**: Three losses are combined:
+3. **Loss Calculation**: Five losses are combined:
    - Regression loss (MSE): Predicts continuous performance score
    - Ranking loss: Learns to compare videos
    - Bucketing loss: Classifies into Low/Medium/High/Viral
+   - View count loss: Predicts number of views (log-space)
+   - View bucket loss: Classifies into view tiers (<1K to 1M+)
 4. **Backpropagation**: Model weights are updated
 5. **Early Stopping**: Training stops when validation loss plateaus
 
@@ -57,6 +59,8 @@ Video Features (1536-d per second)
 │ - Regression      │  → Performance score (0-1)
 │ - Ranking         │  → Comparison score
 │ - Bucketing       │  → Low/Medium/High/Viral
+│ - View Count      │  → Predicted views (50K, 1M, etc.)
+│ - View Bucket     │  → <1K / 1K-10K / 10K-100K / 100K-1M / 1M+
 └───────────────────┘
 ```
 
@@ -188,6 +192,11 @@ predictor = Predictor(model=model, device="cpu")
 result = predictor.predict_single(video_features)
 print(f"Score: {result['regression_score']:.2f}")
 print(f"Category: {result['predicted_bucket']}")
+
+# View count prediction (if available)
+if "predicted_views" in result:
+    print(f"Predicted Views: {result['predicted_views']['formatted']}")
+    print(f"View Tier: {result['predicted_views']['bucket']}")
 ```
 
 ## Pre-trained Models
