@@ -260,6 +260,14 @@ class Trainer:
         continuous_label = batch["continuous_label"].to(self.device)
         bucket_label = batch["bucket_label"].to(self.device)
 
+        # View prediction labels (if available)
+        view_count_label = None
+        view_bucket_label = None
+        if "view_count_label" in batch:
+            view_count_label = batch["view_count_label"].to(self.device)
+        if "view_bucket_label" in batch:
+            view_bucket_label = batch["view_bucket_label"].to(self.device)
+
         # Create ranking pairs within batch
         pair_data = create_intra_batch_pairs(batch)
         if pair_data:
@@ -274,9 +282,19 @@ class Trainer:
                 video_mask,
             )
 
+            # Build targets dict
+            targets = {
+                "continuous": continuous_label,
+                "bucket_label": bucket_label,
+            }
+            if view_count_label is not None:
+                targets["view_count_label"] = view_count_label
+            if view_bucket_label is not None:
+                targets["view_bucket_label"] = view_bucket_label
+
             losses = self.loss_fn(
                 predictions,
-                {"continuous": continuous_label, "bucket_label": bucket_label},
+                targets,
                 pair_data,
             )
             loss = losses["total"] / self.gradient_accumulation_steps
