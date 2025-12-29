@@ -91,22 +91,81 @@ def parse_args():
     return parser.parse_args()
 
 
+def detect_model_config(state_dict: dict) -> dict:
+    """Auto-detect model configuration from checkpoint state dict.
+
+    This analyzes the shapes of saved weights to determine the model architecture.
+    """
+    config = {
+        "video_input_dim": 1536,
+        "visual_hidden_dim": 512,
+        "num_transformer_layers": 4,
+        "num_attention_heads": 8,
+        "max_seq_len": 300,
+        "dropout": 0.1,
+    }
+
+    # Detect visual_hidden_dim from input projection
+    if "visual_tower.input_projection.0.weight" in state_dict:
+        config["visual_hidden_dim"] = state_dict["visual_tower.input_projection.0.weight"].shape[0]
+
+    # Detect max_seq_len from positional encoding
+    if "visual_tower.positional_encoding.position_embeddings.weight" in state_dict:
+        config["max_seq_len"] = state_dict["visual_tower.positional_encoding.position_embeddings.weight"].shape[0]
+
+    # Count transformer layers
+    layer_count = 0
+    while f"visual_tower.transformer.layers.{layer_count}.self_attn.in_proj_weight" in state_dict:
+        layer_count += 1
+    if layer_count > 0:
+        config["num_transformer_layers"] = layer_count
+
+    # Detect attention heads from in_proj size
+    if "visual_tower.transformer.layers.0.self_attn.in_proj_weight" in state_dict:
+        in_proj_size = state_dict["visual_tower.transformer.layers.0.self_attn.in_proj_weight"].shape[0]
+        # in_proj_weight has shape [3 * hidden_dim, hidden_dim] for Q, K, V
+        # Each head has head_dim = hidden_dim / num_heads
+        hidden_dim = config["visual_hidden_dim"]
+        # Default to 8, but adjust based on common configurations
+        if hidden_dim == 256:
+            config["num_attention_heads"] = 4
+        elif hidden_dim == 384:
+            config["num_attention_heads"] = 6
+        elif hidden_dim == 512:
+            config["num_attention_heads"] = 8
+
+    return config
+
+
 def load_model(checkpoint_path: str = None, device: str = None):
-    """Load the prediction model."""
+    """Load the prediction model with auto-detected configuration."""
     if device is None:
         device = "cuda" if torch.cuda.is_available() else "cpu"
 
-    # Create model
-    model = VideoPerformancePredictor()
-
-    # Load checkpoint if provided
+    # Load checkpoint first to detect config
     if checkpoint_path and Path(checkpoint_path).exists():
         print(f"Loading checkpoint: {checkpoint_path}")
-        checkpoint = torch.load(checkpoint_path, map_location=device)
+        checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)
+
+        # Check if config was saved in checkpoint
+        if "model_config" in checkpoint:
+            config = checkpoint["model_config"]
+            print(f"Using saved config: {config['visual_hidden_dim']}d, "
+                  f"{config['num_transformer_layers']} layers")
+        else:
+            # Auto-detect from state dict
+            config = detect_model_config(checkpoint["model_state_dict"])
+            print(f"Auto-detected config: {config['visual_hidden_dim']}d, "
+                  f"{config['num_transformer_layers']} layers, "
+                  f"{config['max_seq_len']} max_seq_len")
+
+        # Create model with detected config
+        model = VideoPerformancePredictor(**config)
         model.load_state_dict(checkpoint["model_state_dict"])
     else:
         print("No checkpoint provided - using untrained model")
         print("Train with: python scripts/train.py")
+        model = VideoPerformancePredictor()
 
     model = model.to(device)
     model.eval()
@@ -175,6 +234,56 @@ def predict_single_video(
     print(f"Predicted Bucket: {result['predicted_bucket']}")
     print(f"Regression Score: {result['regression_score']:.3f}")
     print(f"Ranking Score:    {result['ranking_score']:.3f}")
+
+    # Display uncertainty-aware prediction interval if available
+    if "prediction_interval" in result:
+        interval = result["prediction_interval"]
+
+        # Convert to percentages and clamp to valid range (0-100%)
+        lower_pct = max(0, min(100, interval['lower'] * 100))
+        upper_pct = max(0, min(100, interval['upper'] * 100))
+        median_pct = max(0, min(100, interval['median'] * 100))
+        conf_pct = int(interval['confidence'] * 100)
+        width_pct = upper_pct - lower_pct
+
+        # Determine certainty level
+        if width_pct < 20:
+            certainty = "High"
+            certainty_desc = "Model is confident"
+        elif width_pct < 40:
+            certainty = "Medium"
+            certainty_desc = "Model is moderately confident"
+        else:
+            certainty = "Low"
+            certainty_desc = "Model is uncertain"
+
+        print(f"\n{'='*40}")
+        print("PERFORMANCE ESTIMATE")
+        print(f"{'='*40}")
+        print(f"  Expected Performance: {median_pct:.0f}%")
+        print(f"  Likely Range:         {lower_pct:.0f}% - {upper_pct:.0f}%")
+        print(f"  Confidence:           {conf_pct}%")
+        print(f"  Model Certainty:      {certainty} ({certainty_desc})")
+
+        # Visual bar showing the range
+        bar_width = 40
+        low_pos = int(lower_pct / 100 * bar_width)
+        high_pos = int(upper_pct / 100 * bar_width)
+        med_pos = int(median_pct / 100 * bar_width)
+
+        bar = ["-"] * bar_width
+        for i in range(low_pos, min(high_pos + 1, bar_width)):
+            bar[i] = "█"
+        if 0 <= med_pos < bar_width:
+            bar[med_pos] = "●"
+
+        print(f"\n  0%|{''.join(bar)}|100%")
+        print(f"      {'█'} = likely range, {'●'} = best estimate")
+
+        print(f"\n  What this means:")
+        print(f"  Your video is expected to score around {median_pct:.0f}% (out of 100).")
+        print(f"  With {conf_pct}% confidence, it will score between {lower_pct:.0f}% and {upper_pct:.0f}%.")
+
     print(f"\nBucket Probabilities:")
     for bucket, prob in result['bucket_probabilities'].items():
         bar = "█" * int(prob * 20)

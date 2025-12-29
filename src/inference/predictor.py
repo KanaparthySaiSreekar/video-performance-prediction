@@ -143,6 +143,16 @@ class Predictor:
             "engagement_drop_time": signals["engagement_drop_time"].cpu(),
         }
 
+        # Add prediction intervals if available
+        if "prediction_interval" in predictions:
+            interval = predictions["prediction_interval"]
+            results["prediction_interval"] = {
+                "lower": interval["lower"].cpu(),
+                "median": interval["median"].cpu(),
+                "upper": interval["upper"].cpu(),
+                "confidence": interval["confidence"],
+            }
+
         return results
 
     def predict_single(
@@ -180,7 +190,7 @@ class Predictor:
         bucket_idx = results["predicted_bucket"][0].item()
         bucket_probs = results["bucket_probabilities"][0].tolist()
 
-        return {
+        output = {
             "regression_score": results["regression_score"][0].item(),
             "ranking_score": results["ranking_score"][0].item(),
             "predicted_bucket": self.BUCKET_NAMES[bucket_idx],
@@ -191,6 +201,27 @@ class Predictor:
             "engagement_drop_time": results["engagement_drop_time"][0].item(),
             "attention_weights": results["attention_weights"][0].tolist(),
         }
+
+        # Add prediction interval if available
+        if "prediction_interval" in results:
+            interval = results["prediction_interval"]
+            lower = interval["lower"][0].item()
+            median = interval["median"][0].item()
+            upper = interval["upper"][0].item()
+            confidence = interval["confidence"]
+
+            # Format as percentage
+            conf_pct = int(confidence * 100)
+
+            output["prediction_interval"] = {
+                "lower": lower,
+                "median": median,
+                "upper": upper,
+                "confidence": confidence,
+                "display": f"{lower:.2f} - {upper:.2f} ({conf_pct}% CI)",
+            }
+
+        return output
 
     def compare_videos(
         self,

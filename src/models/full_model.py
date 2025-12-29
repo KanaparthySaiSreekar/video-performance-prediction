@@ -63,6 +63,9 @@ class VideoPerformancePredictor(nn.Module):
         fusion_output_dim: int = 256,
         # Output config
         num_buckets: int = 4,
+        # Uncertainty config
+        enable_uncertainty: bool = True,
+        quantiles: Optional[list] = None,
         # Regularization
         dropout: float = 0.1,
         feature_dropout: float = 0.3,
@@ -124,11 +127,13 @@ class VideoPerformancePredictor(nn.Module):
             dropout=dropout,
         )
 
-        # Multi-Task Output Heads
+        # Multi-Task Output Heads (with uncertainty estimation)
         self.output_heads = MultiTaskOutputHeads(
             input_dim=fusion_output_dim,
             num_buckets=num_buckets,
             dropout=dropout,
+            enable_uncertainty=enable_uncertainty,
+            quantiles=quantiles or [0.05, 0.5, 0.95],  # 90% prediction interval
         )
 
         # Store dimensions for reference
